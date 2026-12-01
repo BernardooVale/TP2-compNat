@@ -1,0 +1,442 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[brazilian]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{geometry}
+\usepackage{hyperref}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{xcolor}
+
+\geometry{
+    left=2.5cm,
+    right=2.5cm,
+    top=2.5cm,
+    bottom=2.5cm
+}
+
+\graphicspath{{../figuras/}}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+\title{
+    \textbf{Ajuste de Classificador $k$-NN Ponderado via Otimização por Enxame de Partículas (PSO)} \\
+    \large Trabalho Prático 2 -- Computação Natural
+}
+\author{Bernardo Vale dos Santos Bento - 2023002065}
+\date{Novembro de 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Este relatório apresenta a implementação e a análise experimental de um algoritmo de Otimização por Enxame de Partículas (\textit{Particle Swarm Optimization} -- PSO) aplicado ao ajuste simultâneo dos pesos dos atributos e do número de vizinhos $k$ de um classificador $k$-NN ponderado. Os experimentos foram conduzidos em três bases de dados desbalanceadas e com atributos de ruído (\textit{aurora}, \textit{boreal} e \textit{caatinga}), utilizando acurácia balanceada por \textit{leave-one-out} (LOO) em amostra estratificada como função de \textit{fitness}. comparou-se o PSO com o $k$-NN padrão ($k=5$, voto uniforme), com o $k$-NN sem pesos (otimizando apenas $k$) e com uma busca aleatória de mesmo orçamento (500 avaliações). Além disso, realizou-se um estudo de sensibilidade sobre a inércia $\omega$, os coeficientes $c_1$ e $c_2$, a velocidade máxima $v_{\max}$, a relação entre tamanho do enxame e iterações $(S, T)$, a topologia (global vs.\ anel) e o tamanho da amostra da \textit{fitness} ($n \in \{250, 1000, 2000\}$). Os resultados demonstram que o PSO supera consistentemente o $k$-NN padrão e o $k$-NN sem pesos nas três bases (com ganhos médios de até $+29{,}3$ pontos percentuais sobre o padrão e $+19{,}0$ p.p.\ sobre o $k$-NN sem pesos em \textit{caatinga}), além de superar a busca aleatória na \textit{fitness} em 100\% das sementes e no teste em até 10/10 sementes.
+\end{abstract}
+
+\section{Introdução}
+
+O algoritmo dos $k$ vizinhos mais próximos ($k$-NN)~\cite{cover1967} é um método de aprendizado baseado em instâncias que classifica novos exemplos a partir dos rótulos dos $k$ exemplos de treinamento mais próximos. Apesar de sua simplicidade e ausência de fase explícita de treinamento, o desempenho do $k$-NN é fortemente sensível à escolha do hiperparâmetro $k$ e à métrica de distância utilizada. Em bases de dados com muitos atributos irrelevantes ou ruidosos, a distância euclidiana padrão atribui a mesma importância a todas as dimensões, degradando a vizinhança local e a acurácia de classificação. Uma estratégia clássica para mitigar esse problema é a atribuição de pesos contínuos aos atributos~\cite{wettschereck1997}, permitindo atenuar atributos ruidosos e enfatizar os informativos.
+
+Neste trabalho, emprega-se a Otimização por Enxame de Partículas (PSO)~\cite{kennedy1995,shi1998} para buscar, simultaneamente, os pesos $w = (w_1, \dots, w_p)$ dos $p$ atributos e o valor ímpar de $k \in \{1, 3, \dots, 51\}$ que maximizam a acurácia balanceada do classificador $k$-NN. A pergunta central que norteia este estudo é: \textit{o $k$-NN ajustado pelo PSO supera o $k$-NN padrão, um $k$-NN sem pesos com $k$ bem escolhido e uma busca aleatória~\cite{bergstra2012} executada com o mesmo orçamento de avaliações?}
+
+As avaliações foram conduzidas sobre três conjuntos de dados tabulares numéricos (\textit{aurora}, \textit{boreal} e \textit{caatinga}), cujas características são resumidas na Tabela~\ref{tab:bases}. Essas bases foram modificadas com desbalanceamento artificial apenas no conjunto de treino (mantendo as proporções originais no teste) e com a inserção de atributos de ruído sem utilidade preditiva.
+
+\begin{table}[H]
+    \centering
+    \caption{Resumo das bases de dados utilizadas nos experimentos.}
+    \label{tab:bases}
+    \begin{tabular}{lccccc}
+        \toprule
+        Base & Atributos ($p$) & Treino & Teste & Classes ($c$) & Desbalanceamento (treino) \\
+        \midrule
+        \textit{aurora}   & 48  & 12.818 & 5.000 & 2  & 17 : 1 \\
+        \textit{boreal}   & 30  & 9.876  & 4.755 & 2  & 15 : 1 \\
+        \textit{caatinga} & 120 & 2.480  & 1.375 & 11 & 8 : 1  \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\section{Implementação e Decisões de Projeto}
+
+Toda a implementação do classificador $k$-NN ponderado, da função de \textit{fitness} e do otimizador PSO foi desenvolvida em Python utilizando apenas NumPy, pandas e utilitários auxiliares do scikit-learn (padronização, amostragem estratificada e o \textit{baseline} \texttt{KNeighborsClassifier}).
+
+\subsection{Representação das Partículas e Decodificação}
+
+Cada partícula é representada por um vetor $u = (u_1, \dots, u_p, u_{p+1}) \in [0, 1]^{p+1}$, padronizando o espaço de busca em um hipercubo unitário de dimensão $p+1$. A decodificação para os parâmetros do $k$-NN ocorre da seguinte forma:
+\begin{itemize}
+    \item \textbf{Pesos dos atributos:} cada coordenada $u_j$ ($1 \le j \le p$) é mapeada em escala logarítmica para o intervalo $[0{,}001, 1]$:
+    \begin{equation}
+        w_j = 10^{-3(1 - u_j)}.
+    \end{equation}
+    Essa parametrização garante que pesos pequenos ($w_j < 0{,}01$), capazes de praticamente desligar atributos ruidosos, ocupem um terço do intervalo $[0, 1]$ ($u_j < 1/3$), facilitando sua exploração pelo enxame.
+    \item \textbf{Número de vizinhos ($k$):} a última coordenada $u_{p+1}$ define um número ímpar em $\{1, 3, \dots, 51\}$ dividindo $[0, 1]$ em 26 faixas uniformes:
+    \begin{equation}
+        k = 2 \cdot \min\big(\lfloor 26\,u_{p+1} \rfloor,\, 25\big) + 1,
+    \end{equation}
+    tratando o caso limite $u_{p+1} = 1$ de modo a resultar em $k = 51$.
+\end{itemize}
+
+\subsection{Padronização, Distância e Regra de Voto}
+
+Os atributos são padronizados com média zero e desvio-padrão unitário (\texttt{StandardScaler}) ajustados exclusivamente sobre o conjunto de treino de cada base e aplicados ao conjunto de teste. A distância entre dois exemplos $x$ e $z$ é a distância euclidiana ponderada:
+\begin{equation}
+    d(x, z) = \sqrt{\sum_{j=1}^{p} \big(w_j (x_j - z_j)\big)^2}.
+\end{equation}
+Para compensar simultaneamente a proximidade dos vizinhos e o desbalanceamento das classes, cada um dos $k$ vizinhos vota em sua classe $i$ com peso:
+\begin{equation}
+    \text{voto} = \frac{1}{d + \varepsilon} \cdot \frac{n}{c\,n_i},
+\end{equation}
+onde $\varepsilon = 10^{-9}$ evita divisão por zero, $n$ é o total de exemplos da base de vizinhos, $c$ é o número de classes e $n_i$ é a frequência da classe $i$ nessa base. O exemplo é atribuído à classe de maior soma de votos (em caso de empate exato, \texttt{np.argmax} seleciona a classe de menor índice, comportamento idêntico ao do scikit-learn).
+
+\subsection{Critério de Avaliação e Cálculo da Fitness}
+
+Como as bases são desbalanceadas, o critério de avaliação é a acurácia balanceada (\textit{balanced accuracy}):
+\begin{equation}
+    \text{bacc} = \frac{1}{c} \sum_{i=1}^{c} \frac{a_i}{m_i},
+\end{equation}
+onde $m_i$ é o número de exemplos reais da classe $i$ e $a_i$ é o número de acertos nessa classe.
+
+A função objetivo a ser minimizada pelo PSO é estimada exclusivamente sobre uma amostra estratificada de $n$ exemplos do treino (com $n = 1.000$ na configuração padrão) por validação \textit{leave-one-out} (LOO):
+\begin{equation}
+    f(u) = 1 - \text{bacc}_{\text{LOO}}(w, k).
+\end{equation}
+Ao final da busca, o melhor vetor global (\textit{gbest}) é decodificado e avaliado uma única vez sobre o conjunto de teste completo, utilizando todo o conjunto de treino como base de vizinhos.
+
+\subsection{Formulação do PSO e Decisões de Implementação}
+
+A atualização de velocidade e posição de cada partícula na iteração $t$ segue as equações canônicas do PSO~\cite{kennedy1995,shi1998}:
+\begin{align}
+    v &\leftarrow \omega\, v + c_1 r_1 \odot (p - u) + c_2 r_2 \odot (g - u), \\
+    u &\leftarrow u + v,
+\end{align}
+com $r_1, r_2 \sim \mathcal{U}(0, 1)^{p+1}$ sorteados independentemente por partícula e iteração, e velocidade limitada coordenada a coordenada ao intervalo $[-v_{\max}, v_{\max}]$. As principais decisões de implementação adotadas foram:
+
+\begin{enumerate}
+    \item \textbf{Busca eficiente de vizinhos:} multiplica-se previamente a matriz de atributos pelos pesos ($X_w = X \odot w$) e computam-se todas as distâncias quadráticas por álgebra matricial vetorizada: $D^2 = \|x\|^2 + \|z\|^2 - 2\,X_w X_w^\top$, truncando eventuais valores negativos de arredondamento para zero. No LOO, preenche-se a diagonal principal com $+\infty$ e utiliza-se \texttt{np.argpartition} para extrair os $k$ menores vizinhos em tempo $O(n^2)$ sem ordenação completa. Na predição em teste, o cálculo é feito em blocos (\textit{batches} de 1024 consultas).
+    \item \textbf{Verificação contra referência:} com pesos unitários, $k=5$ e voto uniforme, a implementação reproduziu exatamente $5000/5000$ predições em \textit{aurora}, $4755/4755$ em \textit{boreal} e $1375/1375$ em \textit{caatinga} em relação ao \texttt{KNeighborsClassifier} do scikit-learn.
+    \item \textbf{Tratamento de fronteira (\textit{absorb}):} coordenadas que ultrapassam $[0, 1]$ são limitadas ao intervalo e as respectivas componentes de velocidade são zeradas ($v_j = 0$), evitando que partículas fiquem pressionadas contra a borda com velocidade acumulada.
+    \item \textbf{Inicialização:} posições iniciais $u \sim \mathcal{U}(0, 1)^{p+1}$ e velocidades iniciais $v \sim \mathcal{U}(-v_{\max}, v_{\max})^{p+1}$.
+    \item \textbf{Pareamento por semente:} para cada semente $s \in \{0, \dots, 9\}$, a amostra estratificada de tamanho $n$ é gerada deterministicamente via \texttt{train\_test\_split(..., stratify=y, random\_state=s)} e compartilhada entre o PSO, o $k$-NN sem pesos e a busca aleatória.
+    \item \textbf{Critério de parada e execução:} orçamento fixo de 500 avaliações (por padrão, $S = 20$ partículas e $T = 25$ iterações, contando a avaliação inicial como a primeira iteração), sem parada antecipada (\texttt{patience=None}) para manter comparação justa entre configurações. Os experimentos foram paralelizados por semente/variante via \texttt{joblib} com cache em disco.
+\end{enumerate}
+
+\section{Resultados e Análise Experimental}
+
+\subsection{Comparações Obrigatórias com a Configuração Sugerida}
+
+Inicialmente, avaliou-se o PSO na configuração sugerida ($S=20$, $T=25$, $\omega=0{,}7$, $c_1=c_2=1{,}5$, $v_{\max}=0{,}2$, topologia global) em 10 sementes com $n=1.000$ frente aos três métodos de referência: $k$-NN padrão ($k=5$, voto uniforme), $k$-NN sem pesos ($w=1$, melhor $k$ na amostra) e busca aleatória (500 avaliações uniformes em $[0,1]^{p+1}$). A Tabela~\ref{tab:comp_base} sintetiza os resultados.
+
+\begin{table}[H]
+    \centering
+    \caption{Comparação entre métodos (média $\pm$ desvio-padrão em 10 sementes, $n=1.000$).}
+    \label{tab:comp_base}
+    \small
+    \begin{tabular}{llcccc}
+        \toprule
+        Base & Método & $\text{bacc}_{\text{LOO}}$ & $\text{bacc}_{\text{Teste}}$ & Gap (LOO $-$ Teste) & $k$ médio \\
+        \midrule
+        \multirow{4}{*}{\textit{aurora}}
+            & $k$-NN Padrão ($k=5$)  & --               & $0{,}5527$           & --                 & $5{,}0$ \\
+            & $k$-NN Sem Pesos       & $0{,}6589 \pm 0{,}0222$ & $0{,}7059 \pm 0{,}0098$ & $-0{,}0469 \pm 0{,}0222$ & $27{,}8 \pm 13{,}8$ \\
+            & Busca Aleatória        & $0{,}7211 \pm 0{,}0250$ & $0{,}7672 \pm 0{,}0433$ & $-0{,}0461 \pm 0{,}0319$ & $25{,}4 \pm 12{,}8$ \\
+            & PSO Base               & $\mathbf{0{,}8142 \pm 0{,}0433}$ & $\mathbf{0{,}8176 \pm 0{,}0853}$ & $-0{,}0033 \pm 0{,}0634$ & $23{,}8 \pm 11{,}0$ \\
+        \midrule
+        \multirow{4}{*}{\textit{boreal}}
+            & $k$-NN Padrão ($k=5$)  & --               & $0{,}5737$           & --                 & $5{,}0$ \\
+            & $k$-NN Sem Pesos       & $0{,}6970 \pm 0{,}0338$ & $0{,}7070 \pm 0{,}0125$ & $-0{,}0100 \pm 0{,}0373$ & $37{,}6 \pm 13{,}0$ \\
+            & Busca Aleatória        & $0{,}7730 \pm 0{,}0220$ & $0{,}7314 \pm 0{,}0235$ & $+0{,}0416 \pm 0{,}0266$ & $29{,}0 \pm 9{,}8$ \\
+            & PSO Base               & $\mathbf{0{,}8177 \pm 0{,}0131}$ & $\mathbf{0{,}7382 \pm 0{,}0224}$ & $+0{,}0796 \pm 0{,}0243$ & $32{,}8 \pm 11{,}7$ \\
+        \midrule
+        \multirow{4}{*}{\textit{caatinga}}
+            & $k$-NN Padrão ($k=5$)  & --               & $0{,}6218$           & --                 & $5{,}0$ \\
+            & $k$-NN Sem Pesos       & $0{,}7008 \pm 0{,}0260$ & $0{,}7249 \pm 0{,}0127$ & $-0{,}0241 \pm 0{,}0242$ & $35{,}2 \pm 12{,}8$ \\
+            & Busca Aleatória        & $0{,}7285 \pm 0{,}0281$ & $0{,}7687 \pm 0{,}0442$ & $-0{,}0401 \pm 0{,}0281$ & $28{,}0 \pm 14{,}9$ \\
+            & PSO Base               & $\mathbf{0{,}9001 \pm 0{,}0329}$ & $\mathbf{0{,}9153 \pm 0{,}0285}$ & $-0{,}0151 \pm 0{,}0153$ & $15{,}2 \pm 11{,}9$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+O salto do $k$-NN padrão ($0{,}5527$--$0{,}6218$) para o $k$-NN sem pesos ($0{,}7059$--$0{,}7249$) evidencia o impacto positivo da regra de voto ponderada por classe/distância e da escolha adequada de $k$. Ainda assim, a comparação pareada por semente (Tabela~\ref{tab:pareado}) mostra que o PSO supera significativamente o $k$-NN sem pesos em quase todas as sementes (8/10 em \textit{aurora}, 9/10 em \textit{boreal} e 10/10 em \textit{caatinga}, com $p < 0{,}01$ no teste de Wilcoxon em todas), confirmando que o ajuste de pesos é essencial. Em relação à busca aleatória, o PSO vence em \textbf{10/10 sementes} na \textit{fitness} LOO em todas as bases ($p = 0{,}0020$), demonstrando busca muito mais eficiente; no teste, vence em 10/10 sementes em \textit{caatinga} ($+14{,}7$ p.p.), 8/10 em \textit{aurora} ($+5{,}0$ p.p.) e 6/10 em \textit{boreal} ($+0{,}7$ p.p.), onde a variância entre amostras reduz a margem. A Figura~\ref{fig:step2_base_vs_rand} ilustra a evolução da \textit{fitness} ao longo das 500 avaliações.
+
+\begin{table}[H]
+    \centering
+    \caption{Comparação pareada por semente (10 sementes): vitórias do PSO Base, diferença média e $p$-valor de Wilcoxon.}
+    \label{tab:pareado}
+    \small
+    \begin{tabular}{llccc}
+        \toprule
+        Comparação & Base & Vitórias / Empates / Derrotas & Diferença Média & Wilcoxon $p$ \\
+        \midrule
+        \multirow{3}{*}{PSO Base vs.\ Busca Aleatória (LOO)}
+            & \textit{aurora}   & 10 / 0 / 0 & $+0{,}0931$ & $0{,}0020$ \\
+            & \textit{boreal}   & 10 / 0 / 0 & $+0{,}0447$ & $0{,}0020$ \\
+            & \textit{caatinga} & 10 / 0 / 0 & $+0{,}1716$ & $0{,}0020$ \\
+        \midrule
+        \multirow{3}{*}{PSO Base vs.\ Busca Aleatória (Teste)}
+            & \textit{aurora}   & 8 / 0 / 2  & $+0{,}0503$ & $0{,}0840$ \\
+            & \textit{boreal}   & 6 / 0 / 4  & $+0{,}0068$ & $0{,}6250$ \\
+            & \textit{caatinga} & 10 / 0 / 0 & $+0{,}1466$ & $0{,}0020$ \\
+        \midrule
+        \multirow{3}{*}{PSO Base vs.\ $k$-NN Sem Pesos (Teste)}
+            & \textit{aurora}   & 8 / 0 / 2  & $+0{,}1117$ & $0{,}0098$ \\
+            & \textit{boreal}   & 9 / 0 / 1  & $+0{,}0312$ & $0{,}0059$ \\
+            & \textit{caatinga} & 10 / 0 / 0 & $+0{,}1904$ & $0{,}0020$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step2_pso_base_vs_random.png}
+    \caption{Evolução da \textit{fitness} ($1 - \text{bacc}_{\text{LOO}}$) do PSO Base em comparação à Busca Aleatória ao longo de 500 avaliações (média $\pm$ desvio-padrão em 10 sementes).}
+    \label{fig:step2_base_vs_rand}
+\end{figure}
+
+\subsection{Estudo de Sensibilidade dos Parâmetros do PSO}
+
+Realizaram-se cinco estudos de sensibilidade variando um fator por vez a partir da configuração base (5 sementes por variante, $n=1.000$, orçamento de 500 avaliações), monitorando a \textit{fitness} do \textit{gbest}, a média dos \textit{pbest}, a diversidade do enxame no hipercubo $[0,1]^{p+1}$, a norma média da velocidade e a fração de partículas que melhoraram o \textit{pbest}. Os resultados numéricos consolidados estão na Tabela~\ref{tab:sensibilidade}.
+
+\begin{table}[H]
+    \centering
+    \caption{Estudo de sensibilidade dos parâmetros do PSO (5 sementes, $n=1.000$).}
+    \label{tab:sensibilidade}
+    \scriptsize
+    \begin{tabular}{llcccccc}
+        \toprule
+        \multirow{2}{*}{Estudo} & \multirow{2}{*}{Variante} & \multicolumn{2}{c}{\textit{aurora}} & \multicolumn{2}{c}{\textit{boreal}} & \multicolumn{2}{c}{\textit{caatinga}} \\
+        \cmidrule(lr){3-4} \cmidrule(lr){5-6} \cmidrule(lr){7-8}
+        & & LOO & Teste & LOO & Teste & LOO & Teste \\
+        \midrule
+        \multirow{4}{*}{Inércia $\omega$}
+            & $\omega = 0{,}4$           & $0{,}8044$ & $0{,}7738$ & $0{,}8233$ & $\mathbf{0{,}7458}$ & $0{,}8754$ & $0{,}8948$ \\
+            & $\omega = 0{,}7$           & $0{,}8105$ & $0{,}8329$ & $0{,}8224$ & $0{,}7399$ & $0{,}8883$ & $0{,}9014$ \\
+            & $\omega = 0{,}9$           & $0{,}8039$ & $\mathbf{0{,}8513}$ & $0{,}8339$ & $0{,}7450$ & $0{,}8816$ & $0{,}9159$ \\
+            & $\omega: 0{,}9 \to 0{,}4$  & $\mathbf{0{,}8352}$ & $0{,}8492$ & $\mathbf{0{,}8354}$ & $0{,}7408$ & $\mathbf{0{,}9113}$ & $\mathbf{0{,}9212}$ \\
+        \midrule
+        \multirow{4}{*}{Coef.\ $(c_1, c_2)$}
+            & $\text{bal}(1{,}5;\, 1{,}5)$        & $0{,}8105$ & $0{,}8329$ & $0{,}8224$ & $0{,}7399$ & $0{,}8883$ & $0{,}9014$ \\
+            & $\text{cog}(2{,}5;\, 0{,}5)$        & $\mathbf{0{,}8372}$ & $\mathbf{0{,}8650}$ & $0{,}8190$ & $0{,}7450$ & $0{,}8736$ & $0{,}8977$ \\
+            & $\text{soc}(0{,}5;\, 2{,}5)$        & $0{,}8079$ & $0{,}8020$ & $0{,}8273$ & $0{,}7486$ & $\mathbf{0{,}8910}$ & $0{,}9034$ \\
+            & $\text{tvac}(2{,}5\!\to\!0{,}5;\, 0{,}5\!\to\!2{,}5)$ & $0{,}8148$ & $0{,}8125$ & $\mathbf{0{,}8396}$ & $\mathbf{0{,}7612}$ & $0{,}8909$ & $\mathbf{0{,}9082}$ \\
+        \midrule
+        \multirow{3}{*}{Vel.\ máx.\ $v_{\max}$}
+            & $v_{\max} = 0{,}05$        & $0{,}7967$ & $0{,}7915$ & $0{,}8152$ & $0{,}7461$ & $0{,}8533$ & $0{,}8719$ \\
+            & $v_{\max} = 0{,}20$        & $0{,}8105$ & $\mathbf{0{,}8329}$ & $\mathbf{0{,}8224}$ & $0{,}7399$ & $\mathbf{0{,}8883}$ & $\mathbf{0{,}9014}$ \\
+            & $v_{\max} = 1{,}00$        & $\mathbf{0{,}8152}$ & $0{,}8275$ & $0{,}8103$ & $\mathbf{0{,}7522}$ & $0{,}8458$ & $0{,}8541$ \\
+        \midrule
+        \multirow{3}{*}{Enxame $(S, T)$}
+            & $S=10,\; T=50$             & $0{,}8090$ & $0{,}8198$ & $0{,}8225$ & $0{,}7423$ & $0{,}8870$ & $0{,}8854$ \\
+            & $S=20,\; T=25$             & $0{,}8105$ & $\mathbf{0{,}8329}$ & $0{,}8224$ & $0{,}7399$ & $0{,}8883$ & $0{,}9014$ \\
+            & $S=50,\; T=10$             & $\mathbf{0{,}8224}$ & $0{,}8315$ & $\mathbf{0{,}8272}$ & $\mathbf{0{,}7449}$ & $\mathbf{0{,}8890}$ & $\mathbf{0{,}9036}$ \\
+        \midrule
+        \multirow{2}{*}{Topologia}
+            & Global                     & $\mathbf{0{,}8105}$ & $\mathbf{0{,}8329}$ & $0{,}8224$ & $0{,}7399$ & $\mathbf{0{,}8883}$ & $\mathbf{0{,}9014}$ \\
+            & Anel (\textit{ring})       & $0{,}7930$ & $0{,}7927$ & $\mathbf{0{,}8267}$ & $\mathbf{0{,}7520}$ & $0{,}8453$ & $0{,}8838$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{Inércia ($\omega$).} Como observado na Figura~\ref{fig:sens_w}, $\omega = 0{,}4$ freia as partículas rapidamente: a diversidade média cai de $1{,}96$ para $0{,}08$ em \textit{aurora} e de $3{,}11$ para $0{,}10$ em \textit{caatinga}, com norma da velocidade abaixo de $0{,}12$ ao final. No extremo oposto, $\omega = 0{,}9$ preserva alta velocidade e diversidade ($0{,}71$ em \textit{aurora} e $0{,}96$ em \textit{caatinga}), mantendo o enxame em exploração contínua até o fim do orçamento. O escalonamento linear $\omega: 0{,}9 \to 0{,}4$ combina ambos os regimes e alcançou a melhor \textit{fitness} LOO nas três bases ($0{,}8352$, $0{,}8354$ e $0{,}9113$).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step3_inercia_w.png}
+    \caption{Impacto da inércia $\omega$ sobre \textit{fitness}, diversidade, velocidade e fração de melhorias.}
+    \label{fig:sens_w}
+\end{figure}
+
+\paragraph{Coeficientes cognitivo e social ($c_1, c_2$).} A configuração cognitiva $(2{,}5;\, 0{,}5)$ mantém cada partícula próxima ao seu próprio \textit{pbest}, preservando a maior diversidade final ($0{,}61$ em \textit{aurora}, $0{,}54$ em \textit{boreal} e $0{,}89$ em \textit{caatinga}), o que favoreceu \textit{aurora} (LOO $0{,}8372$; teste $0{,}8650$). Já a configuração social $(0{,}5;\, 2{,}5)$ e a variante TVAC ($c_1: 2{,}5\!\to\!0{,}5,\; c_2: 0{,}5\!\to\!2{,}5$) promovem convergência mais rápida ao redor do \textit{gbest}, destacando-se em \textit{boreal} e \textit{caatinga} (Figura~\ref{fig:sens_c}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step3_coeficientes_c1_c2.png}
+    \caption{Impacto dos coeficientes $c_1$ e $c_2$ na dinâmica do enxame.}
+    \label{fig:sens_c}
+\end{figure}
+
+\paragraph{Velocidade máxima ($v_{\max}$).} Limitar o passo a $v_{\max} = 0{,}05$ torna o deslocamento excessivamente lento para 25 iterações, reduzindo a qualidade em \textit{aurora} e \textit{caatinga}. Por outro lado, $v_{\max} = 1{,}0$ praticamente remove o limite de passo, provocando saltos amplos e grande oscilação na busca (especialmente prejudicial em \textit{caatinga}, onde $p=120$ e o LOO cai de $0{,}8883$ para $0{,}8458$). O valor intermediário $v_{\max} = 0{,}2$ mostrou-se o mais robusto (Figura~\ref{fig:sens_vmax}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step3_velocidade_vmax.png}
+    \caption{Impacto da velocidade máxima $v_{\max}$ nas curvas de convergência e diversidade.}
+    \label{fig:sens_vmax}
+\end{figure}
+
+\paragraph{Tamanho do enxame vs.\ iterações $(S, T)$.} Com orçamento fixo de 500 avaliações, $S=10, T=50$ converge mais cedo (diversidade final de $0{,}14$ a $0{,}32$) e apresenta pior \textit{gbest} inicial por sortear apenas 10 pontos. Já $S=50, T=10$ inicia com cobertura 5 vezes maior do espaço e encerra ainda com alta diversidade ($0{,}43$ a $0{,}82$), obtendo \textit{fitness} LOO ligeiramente superior nas três bases, embora com poucas gerações para refinar pesos localmente (Figura~\ref{fig:sens_st}).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step3_enxame_S_T.png}
+    \caption{Comparação entre enxame pequeno/longo ($S=10, T=50$), padrão ($S=20, T=25$) e grande/curto ($S=50, T=10$).}
+    \label{fig:sens_st}
+\end{figure}
+
+\paragraph{Topologia (Global vs.\ Anel).} Na topologia em anel (Figura~\ref{fig:sens_topo}), a propagação gradual de boas soluções entre vizinhos imediatos mantém a diversidade final entre $3{,}4\times$ e $4{,}4\times$ maior que na topologia global ($1{,}52$ vs.\ $0{,}35$ em \textit{aurora}; $1{,}06$ vs.\ $0{,}27$ em \textit{boreal}; $2{,}25$ vs.\ $0{,}51$ em \textit{caatinga}). Com apenas 25 iterações, essa difusão lenta impede a convergência em espaços de média e alta dimensão, prejudicando \textit{aurora} e \textit{caatinga}; em \textit{boreal} ($p=30$), porém, evitou sobreajuste excessivo à amostra, elevando o teste de $0{,}7399$ para $0{,}7520$.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step3_topologia.png}
+    \caption{Comparação entre topologia global e topologia em anel.}
+    \label{fig:sens_topo}
+\end{figure}
+
+\paragraph{Respostas às questões de análise (Seção 2.1 do roteiro).}
+\begin{itemize}
+    \item \textit{Quais parâmetros convergem mais cedo e quais ainda exploram ao final?} Convergem mais cedo: $\omega = 0{,}4$, $\text{soc}(0{,}5; 2{,}5)$, $S=10, T=50$ e $v_{\max}=0{,}05$ (por passo reduzido). Permanecem explorando ao final: $\omega = 0{,}9$, $\text{cog}(2{,}5; 0{,}5)$, $S=50, T=10$, $v_{\max}=1{,}0$ e topologia em anel.
+    \item \textit{Convergir cedo é ruim? Em que casos?} Sim, sobretudo em espaços de maior dimensionalidade e múltiplas classes como \textit{caatinga} ($p=120, c=11$), onde $\omega=0{,}4$ perde $3{,}6$ p.p.\ de LOO para $\omega=0{,}9\to 0{,}4$, e em \textit{aurora} ($p=48$). Em \textit{boreal} ($p=30$), a perda de LOO é menor, mas a convergência rápida pode intensificar o ajuste fino a particularidades da amostra.
+    \item \textit{Comportamentos distintos geram resultados finais distintos nas três bases?} Não com a mesma intensidade. Em \textit{caatinga}, escolhas inadequadas ($v_{\max}=1{,}0$ ou anel) derrubam a acurácia em $4$ a $5$ p.p., enquanto em \textit{boreal} quase todas as variantes estabilizam entre $0{,}74$ e $0{,}76$ no teste devido à menor dimensão e maior dificuldade intrínseca de separação.
+    \item \textit{A melhor fitness LOO garante o melhor resultado no teste?} Nem sempre. Em \textit{aurora}, $\omega=0{,}9\to 0{,}4$ obteve o melhor LOO ($0{,}8352$), mas $\omega=0{,}9$ obteve teste ligeiramente superior ($0{,}8513$ vs.\ $0{,}8492$); em \textit{boreal}, $v_{\max}=1{,}0$ teve o pior LOO ($0{,}8103$) e o melhor teste do grupo ($0{,}7522$). Isso decorre da variância amostral e do \textit{overfitting} à amostra LOO.
+\end{itemize}
+
+\subsection{Seleção da Configuração Final e Desempenho no Teste}
+
+Seguindo rigorosamente o protocolo experimental, a escolha da configuração final foi feita exclusivamente pela \textit{fitness} LOO (sem consultar o conjunto de teste). Combinaram-se os melhores fatores individuais ($\omega: 0{,}9\to 0{,}4$, TVAC, $v_{\max}=0{,}2$, $S=50, T=10$) nas topologias global (\texttt{comb\_global}) e anel (\texttt{comb\_ring}) e os resultados foram comparados à configuração base (\texttt{baseline}) nas 5 sementes de sensibilidade:
+\begin{itemize}
+    \item \texttt{baseline}: LOO médio de $0{,}8105$ (\textit{aurora}), $0{,}8224$ (\textit{boreal}) e $0{,}8883$ (\textit{caatinga});
+    \item \texttt{comb\_global}: $0{,}8174$ (\textit{aurora}), $0{,}8320$ (\textit{boreal}) e $0{,}8689$ (\textit{caatinga});
+    \item \texttt{comb\_ring}: $0{,}7726$ (\textit{aurora}), $0{,}8034$ (\textit{boreal}) e $0{,}8123$ (\textit{caatinga}).
+\end{itemize}
+Embora \texttt{comb\_global} tenha superado ligeiramente o \textit{baseline} em \textit{aurora} e \textit{boreal}, a redução para apenas $T=10$ iterações prejudicou fortemente \textit{caatinga} ($-1{,}94$ p.p.\ em LOO), onde 120 pesos exigem mais passos de refinamento iterativo. Assim, pelo desempenho médio global em LOO, a configuração \textbf{baseline} ($S=20, T=25, \omega=0{,}7, c_1=c_2=1{,}5, v_{\max}=0{,}2$, global) foi selecionada como configuração final.
+
+A Tabela~\ref{tab:comp_base} já apresenta os resultados completos nas 10 sementes (pois PSO Final coincide com PSO Base). Os tempos médios de execução por busca (rodando em paralelo nas 10 sementes) foram de $70{,}82 \pm 4{,}88\,\text{s}$ em \textit{aurora}, $64{,}00 \pm 4{,}11\,\text{s}$ em \textit{boreal} e $57{,}62 \pm 1{,}21\,\text{s}$ em \textit{caatinga} (em execução isolada sem contenção de CPU, uma busca em \textit{boreal} levou $12{,}15\,\text{s}$). A Figura~\ref{fig:step4_boxplot} resume as distribuições finais no teste.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step4_boxplot_comparacao_final.png}
+    \caption{Distribuição da acurácia balanceada no teste para os métodos avaliados (10 sementes, $n=1.000$).}
+    \label{fig:step4_boxplot}
+\end{figure}
+
+Quanto à discrepância entre $\text{bacc}_{\text{LOO}}$ e $\text{bacc}_{\text{Teste}}$, observam-se os dois sinais previstos na literatura:
+\begin{itemize}
+    \item \textbf{Gap positivo (\textit{boreal}, $+0{,}0796$):} indica \textit{overfitting} dos pesos e de $k$ à amostra LOO de $1.000$ exemplos — a busca ajusta os 30 pesos para maximizar acertos naquela subamostra específica, sem plena generalização para o teste.
+    \item \textbf{Gap negativo (\textit{aurora}, $-0{,}0033$; \textit{caatinga}, $-0{,}0151$):} também observado no $k$-NN sem pesos ($-0{,}0469$ e $-0{,}0241$), ocorre porque a avaliação final no teste utiliza \textbf{todo o conjunto de treino} ($12.818$ exemplos em \textit{aurora} e $2.480$ em \textit{caatinga}) como base de vizinhos, oferecendo uma vizinhança muito mais densa e representativa (especialmente para classes raras) do que a amostra de $1.000$ exemplos usada no LOO.
+\end{itemize}
+
+\subsection{Estudo do Tamanho da Amostra da Fitness}
+
+Avaliou-se a configuração final com amostras estratificadas de $n \in \{250, 1000, 2000\}$ exemplos nas 10 sementes (Tabela~\ref{tab:amostra} e Figura~\ref{fig:step5_sample_size}).
+
+\begin{table}[H]
+    \centering
+    \caption{Impacto do tamanho da amostra $n$ no PSO Final (média $\pm$ desvio-padrão em 10 sementes).}
+    \label{tab:amostra}
+    \small
+    \begin{tabular}{llcccc}
+        \toprule
+        Base & $n$ & $\text{bacc}_{\text{LOO}}$ & $\text{bacc}_{\text{Teste}}$ & Gap (LOO $-$ Teste) & Tempo (s) \\
+        \midrule
+        \multirow{3}{*}{\textit{aurora}}
+            & 250  & $0{,}8307 \pm 0{,}0497$ & $0{,}6877 \pm 0{,}0737$ & $+0{,}1430 \pm 0{,}0775$ & $8{,}27 \pm 0{,}61$ \\
+            & 1000 & $0{,}8142 \pm 0{,}0433$ & $0{,}8176 \pm 0{,}0853$ & $-0{,}0033 \pm 0{,}0634$ & $70{,}82 \pm 4{,}88$ \\
+            & 2000 & $0{,}8706 \pm 0{,}0462$ & $\mathbf{0{,}8939 \pm 0{,}0502}$ & $-0{,}0233 \pm 0{,}0186$ & $239{,}94 \pm 10{,}32$ \\
+        \midrule
+        \multirow{3}{*}{\textit{boreal}}
+            & 250  & $0{,}8472 \pm 0{,}0745$ & $0{,}6917 \pm 0{,}0473$ & $+0{,}1555 \pm 0{,}0546$ & $6{,}01 \pm 1{,}16$ \\
+            & 1000 & $0{,}8177 \pm 0{,}0131$ & $0{,}7382 \pm 0{,}0224$ & $+0{,}0796 \pm 0{,}0243$ & $64{,}00 \pm 4{,}11$ \\
+            & 2000 & $0{,}8104 \pm 0{,}0164$ & $\mathbf{0{,}7698 \pm 0{,}0286}$ & $+0{,}0407 \pm 0{,}0271$ & $233{,}79 \pm 17{,}52$ \\
+        \midrule
+        \multirow{3}{*}{\textit{caatinga}}
+            & 250  & $0{,}7862 \pm 0{,}0377$ & $0{,}8211 \pm 0{,}0331$ & $-0{,}0349 \pm 0{,}0353$ & $2{,}65 \pm 0{,}20$ \\
+            & 1000 & $0{,}9001 \pm 0{,}0329$ & $0{,}9153 \pm 0{,}0285$ & $-0{,}0151 \pm 0{,}0153$ & $57{,}62 \pm 1{,}21$ \\
+            & 2000 & $0{,}9112 \pm 0{,}0127$ & $\mathbf{0{,}9164 \pm 0{,}0191}$ & $-0{,}0053 \pm 0{,}0144$ & $210{,}26 \pm 0{,}97$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Com $n = 250$, a busca é cerca de $9\times$ a $22\times$ mais rápida, mas sofre severo \textit{overfitting} em \textit{aurora} (gap de $+14{,}3$ p.p.) e \textit{boreal} (gap de $+15{,}6$ p.p.): com apenas 250 exemplos e forte desbalanceamento (17:1 e 15:1), há pouquíssimos exemplos da classe minoritária e dezenas de pesos livres para ajustar, fazendo o LOO superestimar drasticamente o desempenho real. Em contraste, $n = 2.000$ multiplica o custo computacional por $\sim 3{,}5\times$ (por crescer quadraticamente com $n$), mas reduz a variância, diminui o \textit{overfitting} em \textit{boreal} (gap cai à metade, de $+0{,}0796$ para $+0{,}0407$) e eleva a acurácia de teste em \textit{aurora} de $0{,}8176$ para $0{,}8939$.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step5_sample_size.png}
+    \caption{Efeito do tamanho da amostra $n$ sobre acurácia LOO, acurácia de teste e tempo de execução.}
+    \label{fig:step5_sample_size}
+\end{figure}
+
+\subsection{Análise dos Pesos Encontrados e Valores de $k$}
+
+Pela decodificação logarítmica, $w_j < 0{,}01$ ocorre sempre que $u_j < 1/3$ ($\approx 33{,}3\%$ ao acaso). Analisando as soluções do PSO Final nas 10 sementes (Tabela~\ref{tab:pesos} e Figuras~\ref{fig:step6_pesos} e~\ref{fig:step6_k}), observa-se que a fração média de pesos abaixo de $0{,}01$ é de $30{,}0\%$ em \textit{aurora}, $32{,}0\%$ em \textit{boreal} e $30{,}4\%$ em \textit{caatinga} — valores muito próximos aos da busca aleatória ($34{,}4\%$, $29{,}0\%$ e $33{,}3\%$).
+
+\begin{table}[H]
+    \centering
+    \caption{Estatísticas dos pesos encontrados e dos valores de $k$ pelo PSO Final (10 sementes).}
+    \label{tab:pesos}
+    \scriptsize
+    \setlength{\tabcolsep}{4pt}
+    \begin{tabular}{lcccccc}
+        \toprule
+        Base & $p$ & Fração $w < 0{,}01$ & Atrib.\ ($\bar{w} < 0{,}01$) & Atrib.\ ($< 0{,}05$ em todas) & Spearman & $k$ (média / med.) \\
+        \midrule
+        \textit{aurora}   & 48  & $0{,}300 \pm 0{,}072$ & 0 & 2 & $0{,}0619$ & $23{,}8$ / $19{,}0$ \\
+        \textit{boreal}   & 30  & $0{,}320 \pm 0{,}088$ & 1 & 1 & $0{,}0771$ & $32{,}8$ / $32{,}0$ \\
+        \textit{caatinga} & 120 & $0{,}304 \pm 0{,}044$ & 1 & 2 & $0{,}0679$ & $15{,}2$ / $11{,}0$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Além disso, a correlação de Spearman média entre os vetores de pesos de sementes distintas é baixa ($0{,}062$ a $0{,}077$), e apenas 1 a 2 atributos mantêm peso $< 0{,}05$ em todas as 10 sementes. Isso indica que, com orçamento de 500 avaliações em espaços de 31 a 121 dimensões, o PSO não realiza uma seleção esparsa única de atributos, mas encontra diferentes combinações de pesos capazes de atenuar parte do ruído e amplificar subconjuntos discriminativos redundantes. Quanto a $k$, \textit{caatinga} prefere vizinhanças menores (mediana $k=11$), \textit{aurora} valores intermediários (mediana $k=19$) e \textit{boreal} vizinhanças mais amplas (mediana $k=32$) para suavizar fronteiras ruidosas.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{step6_pesos.png}
+    \caption{Análise dos pesos dos atributos encontrados pelo PSO Final nas 10 sementes.}
+    \label{fig:step6_pesos}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.92\textwidth]{step6_distribuicao_k.png}
+    \caption{Distribuição dos valores de $k$ selecionados pelo PSO Final nas três bases.}
+    \label{fig:step6_k}
+\end{figure}
+
+\section{Conclusões}
+
+Os experimentos respondem afirmativamente à pergunta central do trabalho: o classificador $k$-NN ajustado pelo PSO supera com ampla vantagem o $k$-NN padrão ($+26{,}5$ p.p.\ em \textit{aurora}, $+16{,}5$ p.p.\ em \textit{boreal} e $+29{,}4$ p.p.\ em \textit{caatinga}), supera estatisticamente o $k$-NN sem pesos em 27 de 30 comparações pareadas (com $p < 0{,}01$ nas três bases) — provando que a ponderação de atributos é determinante — e vence a busca aleatória em 100\% das sementes na função de \textit{fitness} LOO e em 24 de 30 sementes no teste.
+
+O estudo de sensibilidade evidenciou que o comportamento do enxame depende da dimensionalidade e da estrutura de cada base: valores intermediários de velocidade máxima ($v_{\max} = 0{,}2$) e inércia decrescente ($\omega: 0{,}9 \to 0{,}4$) equilibram melhor exploração e explotação, enquanto topologias de difusão lenta (anel) ou enxames com poucas iterações ($T=10$) prejudicam bases de alta dimensão como \textit{caatinga} ($p=120$) sob orçamento limitado de 500 avaliações. Por fim, o tamanho da amostra LOO mostrou-se crítico: amostras muito pequenas ($n=250$) induzem forte \textit{overfitting}, ao passo que $n=1.000$ ou $n=2.000$ produzem estimativas confiáveis e excelente generalização no teste.
+
+\begin{thebibliography}{9}
+
+\bibitem{kennedy1995}
+J. Kennedy e R. Eberhart.
+\newblock Particle swarm optimization.
+\newblock In \textit{Proceedings of ICNN'95 -- International Conference on Neural Networks}, 1995.
+
+\bibitem{shi1998}
+Y. Shi e R. Eberhart.
+\newblock A modified particle swarm optimizer.
+\newblock In \textit{IEEE International Conference on Evolutionary Computation}, 1998.
+
+\bibitem{cover1967}
+T. Cover e P. Hart.
+\newblock Nearest neighbor pattern classification.
+\newblock \textit{IEEE Transactions on Information Theory}, 13(1), 1967.
+
+\bibitem{wettschereck1997}
+D. Wettschereck, D. W. Aha e T. Mohri.
+\newblock A review and empirical evaluation of feature weighting methods for a class of lazy learning algorithms.
+\newblock \textit{Artificial Intelligence Review}, 11, 1997.
+
+\bibitem{bergstra2012}
+J. Bergstra e Y. Bengio.
+\newblock Random search for hyper-parameter optimization.
+\newblock \textit{Journal of Machine Learning Research}, 13, 2012.
+
+\end{thebibliography}
+
+\end{document}
